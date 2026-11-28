@@ -133,24 +133,84 @@ export function getNowInUTC8(): Date {
 }
 
 /**
- * Return today's date formatted as YYYY-MM-DD in UTC+8 (Asia/Shanghai)
- * Crossing 00:00:00 in UTC+8 immediately transitions to the next day.
+ * Format any Date/timestamp as YYYY-MM-DD in UTC+8 (Asia/Shanghai)
  */
-export function getTodayDateString(): string {
+export function formatDateInUTC8(dateInput: Date | string | number): string {
+  const dateObj = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(dateObj.getTime())) {
+    return getTodayDateString();
+  }
   try {
     return new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Asia/Shanghai',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
-    }).format(new Date());
+    }).format(dateObj);
   } catch {
-    const utc8 = getNowInUTC8();
+    const utcMs = dateObj.getTime() + dateObj.getTimezoneOffset() * 60000;
+    const utc8 = new Date(utcMs + 8 * 3600000);
     const y = utc8.getFullYear();
     const m = String(utc8.getMonth() + 1).padStart(2, '0');
     const d = String(utc8.getDate()).padStart(2, '0');
     return `${y}-${m}-${d}`;
   }
+}
+
+/**
+ * Return today's date formatted as YYYY-MM-DD in UTC+8 (Asia/Shanghai)
+ * Crossing 00:00:00 in UTC+8 immediately transitions to the next day.
+ */
+export function getTodayDateString(): string {
+  return formatDateInUTC8(new Date());
+}
+
+/**
+ * Build a DayRecord from a task list for a given date.
+ */
+export function buildDayRecord(date: string, tasks: TaskItem[], requiredCount?: number): DayRecord {
+  const earned = tasks.filter((t) => t.isCompleted).reduce((sum, t) => sum + t.rewardMinutes, 0);
+  const regularTasks = tasks.filter((t) => !t.isAutoHabit);
+  const completedRegularCount = regularTasks.filter((t) => t.isCompleted).length;
+  const hasFullFiveCompleted =
+    typeof requiredCount === 'number'
+      ? completedRegularCount >= requiredCount
+      : regularTasks.length > 0 && regularTasks.every((t) => t.isCompleted);
+
+  return {
+    date,
+    tasks,
+    earnedMinutes: earned,
+    hasFullFiveCompleted,
+    hasAutoHabit: tasks.some((t) => t.isAutoHabit && t.isCompleted),
+    allCompleted: tasks.length > 0 && tasks.every((t) => t.isCompleted),
+  };
+}
+
+/**
+ * Infer the UTC+8 date (YYYY-MM-DD) a cloud task list belongs to,
+ * used as fallback when legacy cloud payloads lack an explicit tasksDate field.
+ */
+export function inferTasksDateInUTC8(tasks: TaskItem[], updatedAt?: string): string | null {
+  let latestCompletedMs = -1;
+  for (const t of tasks) {
+    if (t.isCompleted && t.completedAt) {
+      const ms = new Date(t.completedAt).getTime();
+      if (!Number.isNaN(ms) && ms > latestCompletedMs) {
+        latestCompletedMs = ms;
+      }
+    }
+  }
+  if (latestCompletedMs > 0) {
+    return formatDateInUTC8(latestCompletedMs);
+  }
+  if (updatedAt) {
+    const ms = new Date(updatedAt).getTime();
+    if (!Number.isNaN(ms)) {
+      return formatDateInUTC8(ms);
+    }
+  }
+  return null;
 }
 
 /**
@@ -339,19 +399,10 @@ export function loadTasks(): TaskItem[] {
     let tasks: TaskItem[] = raw ? JSON.parse(raw) : [];
 
     // If new day, archive yesterday's state to history and re-instantiate today's list
-    if (lastDate && lastDate !== today && tasks.length > 0) {
-      const earned = tasks.filter((t) => t.isCompleted).reduce((sum, t) => sum + t.rewardMinutes, 0);
-      const regularTasks = tasks.filter((t) => !t.isAutoHabit);
-      const allRegularDone = regularTasks.length > 0 && regularTasks.every((t) => t.isCompleted);
-      const dayRec: DayRecord = {
-        date: lastDate,
-        tasks: tasks,
-        earnedMinutes: earned,
-        hasFullFiveCompleted: allRegularDone,
-        hasAutoHabit: tasks.some((t) => t.isAutoHabit && t.isCompleted),
-        allCompleted: tasks.every((t) => t.isCompleted),
-      };
-      saveDayRecord(dayRec);
+    if (lastDate && lastDate !== today) {
+      if (tasks.length > 0) {
+        saveDayRecord(buildDayRecord(lastDate, tasks));
+      }
 
       // Reset for today based on active template
       const templates = loadTemplates();
@@ -407,22 +458,12 @@ export function loadTasks(): TaskItem[] {
 
 export function saveTasks(tasks: TaskItem[]): void {
   try {
+    const today = getTodayDateString();
+    localStorage.setItem(STORAGE_KEYS.LAST_DATE, today);
     localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(tasks));
 
     // Also update today's record in history
-    const today = getTodayDateString();
-    const earned = tasks.filter((t) => t.isCompleted).reduce((sum, t) => sum + t.rewardMinutes, 0);
-    const regularTasks = tasks.filter((t) => !t.isAutoHabit);
-    const allRegularDone = regularTasks.length > 0 && regularTasks.every((t) => t.isCompleted);
-    const dayRec: DayRecord = {
-      date: today,
-      tasks: tasks,
-      earnedMinutes: earned,
-      hasFullFiveCompleted: allRegularDone,
-      hasAutoHabit: tasks.some((t) => t.isAutoHabit && t.isCompleted),
-      allCompleted: tasks.length > 0 && tasks.every((t) => t.isCompleted),
-    };
-    saveDayRecord(dayRec);
+    saveDayRecord(buildDayRecord(today, tasks));
   } catch (e) {
     console.error(e);
   }

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import type { TaskItem, UserSettings, SubjectType, TaskTemplate, DayRecord } from './types';
 import {
   loadTasks,
@@ -11,6 +11,9 @@ import {
   saveDayRecord,
   saveHistory,
   getTodayDateString,
+  createTasksFromTemplate,
+  buildDayRecord,
+  inferTasksDateInUTC8,
   mergeTemplateToTodayTasks,
   checkWeeklyFullAttendanceBonus,
 } from './utils/storage';
@@ -50,6 +53,7 @@ export function App() {
   // Online App Update Detection
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState<boolean>(false);
+  const hasHydratedCloudRef = useRef<boolean>(false);
 
   // Check for App Updates automatically on launch
   useEffect(() => {
@@ -104,66 +108,115 @@ export function App() {
   // 1. Stale-While-Revalidate (SWR) Initial Cloud Load:
   // Immediately initialize from local storage, then fetch fresh data from Cloudflare KV as primary source
   useEffect(() => {
-    pullFromCloudflare(settings.cloudSyncUrl || '/api/sync').then((res) => {
+    const syncEndpoint = settings.cloudSyncUrl || '/api/sync';
+    pullFromCloudflare(syncEndpoint).then((res) => {
       if (res.success && res.data) {
         console.log('Successfully fetched fresh primary data from Cloudflare KV');
         const cloudData = res.data;
+
+        let nextSettings = settings;
         if (cloudData.settings) {
+          nextSettings = { ...settings, ...cloudData.settings };
           setSettings((prev) => ({ ...prev, ...cloudData.settings }));
           saveSettings(cloudData.settings);
         }
+
+        let nextTemplates = templates;
         if (cloudData.templates && Array.isArray(cloudData.templates)) {
           const cleanTemplates = cloudData.templates.filter((t) => t.id !== 'weekend-relaxed');
           if (cleanTemplates.length > 0) {
+            nextTemplates = cleanTemplates;
             setTemplates(cleanTemplates);
             saveTemplates(cleanTemplates);
           }
         }
-        if (cloudData.tasks && Array.isArray(cloudData.tasks)) {
-          let mergedTasks: TaskItem[] = [...cloudData.tasks];
-          // If active template in cloud has tasks (e.g. sports) missing from today's tasks, merge them in
-          if (cloudData.templates && Array.isArray(cloudData.templates) && cloudData.templates[0]?.tasks) {
-            const tmplTasks: TaskTemplate['tasks'] = cloudData.templates[0].tasks;
-            for (let i = 0; i < tmplTasks.length; i++) {
-              const tmplTask = tmplTasks[i];
-              if (!mergedTasks.some((t: TaskItem) => t.subject === tmplTask.subject)) {
-                mergedTasks.push({
-                  id: `task-${Date.now()}-${i}-${tmplTask.subject}`,
-                  subject: tmplTask.subject,
-                  title: tmplTask.title,
-                  description: tmplTask.description,
-                  rewardMinutes: tmplTask.rewardMinutes || 5,
-                  isCompleted: false,
-                  isAutoHabit: false,
-                });
-              }
-            }
-          }
-          if (mergedTasks.length > 0) {
-            setTasks(mergedTasks);
-            saveTasks(mergedTasks);
-          }
-        }
+
+        const cleanHistory: Record<string, DayRecord> = {};
         if (cloudData.history && typeof cloudData.history === 'object') {
-          const cleanHistory: Record<string, DayRecord> = {};
           for (const [date, rec] of Object.entries(cloudData.history as Record<string, DayRecord>)) {
             const hasMockTask = rec?.tasks?.some((t) => t.id && t.id.startsWith('task-thur-'));
             if (!hasMockTask) {
               cleanHistory[date] = rec;
             }
           }
+        }
+
+        const today = getTodayDateString();
+        const cloudTasks = Array.isArray(cloudData.tasks) ? cloudData.tasks : [];
+        const cloudTasksDate =
+          cloudData.tasksDate || inferTasksDateInUTC8(cloudTasks, cloudData.updatedAt) || today;
+
+        if (cloudTasksDate !== today) {
+          // Cloud tasks belong to a past day: archive if needed and reset for today
+          console.log(
+            `[Timezone UTC+8] Cloud tasks belong to ${cloudTasksDate} (today is ${today}). Archiving and resetting.`
+          );
+          if (cloudTasks.length > 0 && !cleanHistory[cloudTasksDate]) {
+            cleanHistory[cloudTasksDate] = buildDayRecord(
+              cloudTasksDate,
+              cloudTasks,
+              nextSettings.requiredTasksForHabit
+            );
+          }
+          const activeTemplate = nextTemplates[0];
+          const freshTasks = activeTemplate ? createTasksFromTemplate(activeTemplate) : [];
+
           setHistory(cleanHistory);
           saveHistory(cleanHistory);
+          if (freshTasks.length > 0) {
+            setTasks(freshTasks);
+            saveTasks(freshTasks);
+          }
+
+          syncCloudFirst(syncEndpoint, {
+            tasks: freshTasks,
+            tasksDate: today,
+            templates: nextTemplates,
+            history: cleanHistory,
+            settings: nextSettings,
+          }).catch(() => {});
+        } else {
+          if (cloudData.history && typeof cloudData.history === 'object') {
+            setHistory(cleanHistory);
+            saveHistory(cleanHistory);
+          }
+          if (cloudTasks.length > 0) {
+            let mergedTasks: TaskItem[] = [...cloudTasks];
+            // If active template in cloud has tasks (e.g. sports) missing from today's tasks, merge them in
+            if (nextTemplates[0]?.tasks) {
+              const tmplTasks: TaskTemplate['tasks'] = nextTemplates[0].tasks;
+              for (let i = 0; i < tmplTasks.length; i++) {
+                const tmplTask = tmplTasks[i];
+                if (!mergedTasks.some((t: TaskItem) => t.subject === tmplTask.subject)) {
+                  mergedTasks.push({
+                    id: `task-${Date.now()}-${i}-${tmplTask.subject}`,
+                    subject: tmplTask.subject,
+                    title: tmplTask.title,
+                    description: tmplTask.description,
+                    rewardMinutes: tmplTask.rewardMinutes || 5,
+                    isCompleted: false,
+                    isAutoHabit: false,
+                  });
+                }
+              }
+            }
+            if (mergedTasks.length > 0) {
+              setTasks(mergedTasks);
+              saveTasks(mergedTasks);
+            }
+          }
         }
       } else if (res.success && !res.data) {
         // Cloud KV is unseeded, seed Cloudflare KV with current initial state
-        syncCloudFirst(settings.cloudSyncUrl || '/api/sync', {
+        syncCloudFirst(syncEndpoint, {
           tasks,
+          tasksDate: getTodayDateString(),
           templates,
           history,
           settings,
         });
       }
+      hasHydratedCloudRef.current = true;
     });
   }, []);
 
@@ -322,9 +375,11 @@ export function App() {
   // Cloud-First Auto-Sync Pipeline:
   // Prioritizes syncing to Cloudflare KV first, then upon success writes to secondary local storage
   useEffect(() => {
+    if (!hasHydratedCloudRef.current) return;
     const timer = setTimeout(() => {
       syncCloudFirst(settings.cloudSyncUrl || '/api/sync', {
         tasks,
+        tasksDate: getTodayDateString(),
         templates,
         history,
         settings,
