@@ -14,6 +14,7 @@ import {
   createTasksFromTemplate,
   buildDayRecord,
   inferTasksDateInUTC8,
+  getStaleCompletedDate,
   mergeTemplateToTodayTasks,
   checkWeeklyFullAttendanceBonus,
 } from './utils/storage';
@@ -145,18 +146,23 @@ export function App() {
         const cloudTasks = Array.isArray(cloudData.tasks) ? cloudData.tasks : [];
         const cloudTasksDate =
           cloudData.tasksDate || inferTasksDateInUTC8(cloudTasks, cloudData.updatedAt) || today;
+        const staleDate = getStaleCompletedDate(cloudTasks, today);
 
-        if (cloudTasksDate !== today) {
-          // Cloud tasks belong to a past day: archive if needed and reset for today
+        if (cloudTasksDate !== today || staleDate) {
+          // Cloud tasks belong to a past day (or contain stale completed tasks from a previous day)
+          const archiveDate = cloudTasksDate !== today ? cloudTasksDate : staleDate!;
           console.log(
-            `[Timezone UTC+8] Cloud tasks belong to ${cloudTasksDate} (today is ${today}). Archiving and resetting.`
+            `[Timezone UTC+8] Cloud tasks belong to ${archiveDate} (today is ${today}). Archiving and resetting.`
           );
-          if (cloudTasks.length > 0 && !cleanHistory[cloudTasksDate]) {
-            cleanHistory[cloudTasksDate] = buildDayRecord(
-              cloudTasksDate,
+          if (cloudTasks.length > 0 && !cleanHistory[archiveDate]) {
+            cleanHistory[archiveDate] = buildDayRecord(
+              archiveDate,
               cloudTasks,
               nextSettings.requiredTasksForHabit
             );
+          }
+          if (staleDate && cleanHistory[today]) {
+            delete cleanHistory[today];
           }
           const activeTemplate = nextTemplates[0];
           const freshTasks = activeTemplate ? createTasksFromTemplate(activeTemplate) : [];

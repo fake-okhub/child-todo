@@ -188,6 +188,23 @@ export function buildDayRecord(date: string, tasks: TaskItem[], requiredCount?: 
 }
 
 /**
+ * Return the past UTC+8 date (YYYY-MM-DD) if any completed regular task has a completedAt
+ * strictly earlier than `today`. This catches stale/polluted task lists even if tasksDate
+ * or an auto-habit timestamp was accidentally stamped with today's date.
+ */
+export function getStaleCompletedDate(tasks: TaskItem[], today: string): string | null {
+  for (const t of tasks) {
+    if (!t.isAutoHabit && t.isCompleted && t.completedAt) {
+      const completedDate = formatDateInUTC8(t.completedAt);
+      if (completedDate < today) {
+        return completedDate;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Infer the UTC+8 date (YYYY-MM-DD) a cloud task list belongs to,
  * used as fallback when legacy cloud payloads lack an explicit tasksDate field.
  */
@@ -398,10 +415,13 @@ export function loadTasks(): TaskItem[] {
     const raw = localStorage.getItem(STORAGE_KEYS.TASKS);
     let tasks: TaskItem[] = raw ? JSON.parse(raw) : [];
 
-    // If new day, archive yesterday's state to history and re-instantiate today's list
-    if (lastDate && lastDate !== today) {
+    const staleDate = getStaleCompletedDate(tasks, today);
+
+    // If new day (or tasks contain stale completed items from a previous day), archive and re-instantiate today's list
+    if ((lastDate && lastDate !== today) || staleDate) {
+      const archiveDate = lastDate && lastDate !== today ? lastDate : staleDate!;
       if (tasks.length > 0) {
-        saveDayRecord(buildDayRecord(lastDate, tasks));
+        saveDayRecord(buildDayRecord(archiveDate, tasks));
       }
 
       // Reset for today based on active template
